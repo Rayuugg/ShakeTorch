@@ -31,5 +31,4 @@ android {
 }
 
 dependencies {
-    compileOnly("com.github.rovo89:XposedBridgeApi:v82")
 }
