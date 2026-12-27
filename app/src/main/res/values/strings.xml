@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">ShakeTorch</string>
+    <string name="xposed_desc">摇晃手机开关手电筒 (HyperOS 3.0 适配)</string>
+</resources>
