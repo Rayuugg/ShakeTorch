@@ -13,4 +13,4 @@ dependencyResolutionManagement {
     }
 }
 rootProject.name = "ShakeTorch"
-include(":app")
+include(":app", ":xposed-stub")
