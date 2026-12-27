@@ -28,13 +28,13 @@ public class MainHook implements IXposedHookLoadPackage {
     private static final float SHAKE_THRESHOLD = 9.5f;
     // 连续两次峰值之间的最大间隔 (毫秒)
     private static final long SHAKE_INTERVAL_MS = 600L;
-    // 触发后的冷却时间 (毫秒)
-    private static final long COOLDOWN_MS = 1500L;
+    // 触发后的冷却时间 (缩短至 1000ms，开灯后 1 秒即可随时摇晃关闭)
+    private static final long COOLDOWN_MS = 1000L;
     // 检测到拿起/移动后的短暂唤醒时长 (毫秒)
     private static final long WAKE_WINDOW_MS = 3500L;
 
     private boolean isInitialized = false;
-    private boolean isTorchOn = false;
+    private volatile boolean isTorchOn = false;
     private volatile boolean isPocketCovered = false;
     private long lastShakePeakTime = 0L;
     private long lastToggleTime = 0L;
@@ -93,11 +93,13 @@ public class MainHook implements IXposedHookLoadPackage {
 
             if (backCameraId == null) return;
 
+            // 监听系统手电筒状态变化（包括从控制中心手动关闭的情况），同步管理唤醒锁
             cameraManager.registerTorchCallback(new CameraManager.TorchCallback() {
                 @Override
                 public void onTorchModeChanged(String cameraId, boolean enabled) {
                     if (backCameraId.equals(cameraId)) {
                         isTorchOn = enabled;
+                        updateWakeLockForTorchState(enabled);
                     }
                 }
             }, null);
@@ -122,7 +124,7 @@ public class MainHook implements IXposedHookLoadPackage {
                 significantMotionListener = new TriggerEventListener() {
                     @Override
                     public void onTrigger(TriggerEvent event) {
-                        if (motionWakeLock != null) {
+                        if (motionWakeLock != null && !isTorchOn) {
                             try {
                                 motionWakeLock.acquire(WAKE_WINDOW_MS);
                             } catch (Throwable ignored) {}
@@ -148,8 +150,9 @@ public class MainHook implements IXposedHookLoadPackage {
                         return;
                     }
 
+                    // 仅在“熄屏 + 口袋遮挡 + 当前未开灯”时拦截（开灯后允许随时摇晃关闭）
                     boolean isScreenOff = (powerManager != null && !powerManager.isInteractive());
-                    if (isScreenOff && isPocketCovered && !isTorchOn) {
+                    if (!isTorchOn && isScreenOff && isPocketCovered) {
                         return;
                     }
 
@@ -177,7 +180,7 @@ public class MainHook implements IXposedHookLoadPackage {
                 public void onAccuracyChanged(Sensor sensor, int accuracy) {}
             }, linearAccel, SensorManager.SENSOR_DELAY_GAME);
 
-            XposedBridge.log("ShakeTorch: 摇晃手电筒监听已启动 (轻晃阈值 9.5f)");
+            XposedBridge.log("ShakeTorch: 摇晃手电筒监听已启动 (双向开关+轻晃阈值 9.5f)");
         } catch (Throwable t) {
             XposedBridge.log("ShakeTorch 初始化失败: " + t.getMessage());
         }
@@ -188,13 +191,23 @@ public class MainHook implements IXposedHookLoadPackage {
             boolean targetState = !isTorchOn;
             cameraManager.setTorchMode(backCameraId, targetState);
             isTorchOn = targetState;
+            updateWakeLockForTorchState(targetState);
             vibrateFeedback(context);
-            if (motionWakeLock != null && motionWakeLock.isHeld()) {
-                motionWakeLock.release();
-            }
         } catch (Throwable t) {
             XposedBridge.log("ShakeTorch 切换失败: " + t.getMessage());
         }
+    }
+
+    // 手电筒开启期间保持唤醒锁确保随时能摇晃关闭（最长兜底 15 分钟防忘关）；关闭后立即释放锁
+    private void updateWakeLockForTorchState(boolean torchEnabled) {
+        if (motionWakeLock == null) return;
+        try {
+            if (torchEnabled) {
+                motionWakeLock.acquire(15 * 60 * 1000L);
+            } else if (motionWakeLock.isHeld()) {
+                motionWakeLock.release();
+            }
+        } catch (Throwable ignored) {}
     }
 
     private void vibrateFeedback(Context context) {
