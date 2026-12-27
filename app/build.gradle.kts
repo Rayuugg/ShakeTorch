@@ -31,4 +31,5 @@ android {
 }
 
 dependencies {
+    compileOnly(project(":xposed-stub"))
 }
