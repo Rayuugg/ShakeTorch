@@ -24,9 +24,9 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage;
 
 public class MainHook implements IXposedHookLoadPackage {
 
-    // 摇晃触发阈值下调至 9.5f (原 14.0f)，手腕自然轻晃两下即可触发，不再费力
+    // 摇晃触发阈值 9.5f，手腕自然轻晃两下即可触发
     private static final float SHAKE_THRESHOLD = 9.5f;
-    // 连续两次峰值之间的最大间隔放宽至 600ms，轻晃动作节奏更从容
+    // 连续两次峰值之间的最大间隔 (毫秒)
     private static final long SHAKE_INTERVAL_MS = 600L;
     // 触发后的冷却时间 (毫秒)
     private static final long COOLDOWN_MS = 1500L;
@@ -56,7 +56,7 @@ public class MainHook implements IXposedHookLoadPackage {
                     @Override
                     protected void afterHookedMethod(MethodHookParam param) {
                         if (isInitialized) return;
-                        Context context = (Context) param.thisObject;
+                        final Context context = (Context) param.thisObject;
                         initShakeListener(context);
                         isInitialized = true;
                     }
@@ -64,11 +64,11 @@ public class MainHook implements IXposedHookLoadPackage {
         );
     }
 
-    private void initShakeListener(Context context) {
+    private void initShakeListener(final Context context) {
         try {
-            SensorManager sensorManager = (SensorManager) context.getSystemService(Context.SENSOR_SERVICE);
-            CameraManager cameraManager = (CameraManager) context.getSystemService(Context.CAMERA_SERVICE);
-            PowerManager powerManager = (PowerManager) context.getSystemService(Context.POWER_SERVICE);
+            final SensorManager sensorManager = (SensorManager) context.getSystemService(Context.SENSOR_SERVICE);
+            final CameraManager cameraManager = (CameraManager) context.getSystemService(Context.CAMERA_SERVICE);
+            final PowerManager powerManager = (PowerManager) context.getSystemService(Context.POWER_SERVICE);
 
             if (sensorManager == null || cameraManager == null) return;
 
@@ -102,7 +102,7 @@ public class MainHook implements IXposedHookLoadPackage {
                 }
             }, null);
 
-            Sensor proximitySensor = sensorManager.getDefaultSensor(Sensor.TYPE_PROXIMITY);
+            final Sensor proximitySensor = sensorManager.getDefaultSensor(Sensor.TYPE_PROXIMITY);
             if (proximitySensor != null) {
                 final float maxRange = proximitySensor.getMaximumRange();
                 sensorManager.registerListener(new SensorEventListener() {
@@ -117,7 +117,7 @@ public class MainHook implements IXposedHookLoadPackage {
                 }, proximitySensor, SensorManager.SENSOR_DELAY_NORMAL);
             }
 
-            Sensor sigMotionSensor = sensorManager.getDefaultSensor(Sensor.TYPE_SIGNIFICANT_MOTION);
+            final Sensor sigMotionSensor = sensorManager.getDefaultSensor(Sensor.TYPE_SIGNIFICANT_MOTION);
             if (sigMotionSensor != null) {
                 significantMotionListener = new TriggerEventListener() {
                     @Override
