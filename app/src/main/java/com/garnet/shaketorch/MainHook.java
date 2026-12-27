@@ -24,19 +24,24 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage;
 
 public class MainHook implements IXposedHookLoadPackage {
 
-    // 摇晃触发阈值 9.5f，手腕自然轻晃两下即可触发
-    private static final float SHAKE_THRESHOLD = 9.5f;
-    // 连续两次峰值之间的最大间隔 (毫秒)
-    private static final long SHAKE_INTERVAL_MS = 600L;
-    // 触发后的冷却时间 (缩短至 1000ms，开灯后 1 秒即可随时摇晃关闭)
+    // 摇晃波峰触发阈值 (9.2f 轻晃手腕即可达到)
+    private static final float SHAKE_PEAK_THRESHOLD = 9.2f;
+    // 回落低谷阈值 (加速度降到此值以下，判定第一次甩动已结束，准备接收第二次)
+    private static final float SHAKE_VALLEY_THRESHOLD = 4.5f;
+    // 整个两次摇晃动作的最大总耗时 (毫秒)
+    private static final long MAX_SHAKE_DURATION_MS = 750L;
+    // 触发后的冷却时间 (毫秒)
     private static final long COOLDOWN_MS = 1000L;
     // 检测到拿起/移动后的短暂唤醒时长 (毫秒)
     private static final long WAKE_WINDOW_MS = 3500L;
 
+    // 状态机阶段：0=等待第一次波峰，1=已达第一次波峰(等待回落)，2=已回落(等待第二次波峰)
+    private int shakeState = 0;
+    private long firstPeakTime = 0L;
+
     private boolean isInitialized = false;
     private volatile boolean isTorchOn = false;
     private volatile boolean isPocketCovered = false;
-    private long lastShakePeakTime = 0L;
     private long lastToggleTime = 0L;
     private String backCameraId = null;
 
@@ -93,7 +98,6 @@ public class MainHook implements IXposedHookLoadPackage {
 
             if (backCameraId == null) return;
 
-            // 监听系统手电筒状态变化（包括从控制中心手动关闭的情况），同步管理唤醒锁
             cameraManager.registerTorchCallback(new CameraManager.TorchCallback() {
                 @Override
                 public void onTorchModeChanged(String cameraId, boolean enabled) {
@@ -142,6 +146,7 @@ public class MainHook implements IXposedHookLoadPackage {
 
             final boolean isRawAccel = (linearAccel.getType() == Sensor.TYPE_ACCELEROMETER);
 
+            // 使用 SENSOR_DELAY_FASTEST 最高采样率，确保不错过任何一次快速轻晃的波峰与低谷
             sensorManager.registerListener(new SensorEventListener() {
                 @Override
                 public void onSensorChanged(SensorEvent event) {
@@ -150,9 +155,9 @@ public class MainHook implements IXposedHookLoadPackage {
                         return;
                     }
 
-                    // 仅在“熄屏 + 口袋遮挡 + 当前未开灯”时拦截（开灯后允许随时摇晃关闭）
                     boolean isScreenOff = (powerManager != null && !powerManager.isInteractive());
                     if (!isTorchOn && isScreenOff && isPocketCovered) {
+                        shakeState = 0;
                         return;
                     }
 
@@ -165,22 +170,34 @@ public class MainHook implements IXposedHookLoadPackage {
                         acceleration = Math.abs(acceleration - SensorManager.GRAVITY_EARTH);
                     }
 
-                    if (acceleration > SHAKE_THRESHOLD) {
-                        if (now - lastShakePeakTime < SHAKE_INTERVAL_MS && now - lastShakePeakTime > 80L) {
+                    // 超时重置状态机（超过 750ms 未完成第二次摇晃则归零）
+                    if (shakeState > 0 && (now - firstPeakTime > MAX_SHAKE_DURATION_MS)) {
+                        shakeState = 0;
+                    }
+
+                    if (shakeState == 0) {
+                        if (acceleration > SHAKE_PEAK_THRESHOLD) {
+                            shakeState = 1;
+                            firstPeakTime = now;
+                        }
+                    } else if (shakeState == 1) {
+                        if (acceleration < SHAKE_VALLEY_THRESHOLD) {
+                            shakeState = 2;
+                        }
+                    } else if (shakeState == 2) {
+                        if (acceleration > SHAKE_PEAK_THRESHOLD) {
+                            shakeState = 0;
                             lastToggleTime = now;
-                            lastShakePeakTime = 0L;
                             toggleTorch(context, cameraManager);
-                        } else {
-                            lastShakePeakTime = now;
                         }
                     }
                 }
 
                 @Override
                 public void onAccuracyChanged(Sensor sensor, int accuracy) {}
-            }, linearAccel, SensorManager.SENSOR_DELAY_GAME);
+            }, linearAccel, SensorManager.SENSOR_DELAY_FASTEST);
 
-            XposedBridge.log("ShakeTorch: 摇晃手电筒监听已启动 (双向开关+轻晃阈值 9.5f)");
+            XposedBridge.log("ShakeTorch: 三段式状态机摇晃手电筒已启动");
         } catch (Throwable t) {
             XposedBridge.log("ShakeTorch 初始化失败: " + t.getMessage());
         }
@@ -198,7 +215,6 @@ public class MainHook implements IXposedHookLoadPackage {
         }
     }
 
-    // 手电筒开启期间保持唤醒锁确保随时能摇晃关闭（最长兜底 15 分钟防忘关）；关闭后立即释放锁
     private void updateWakeLockForTorchState(boolean torchEnabled) {
         if (motionWakeLock == null) return;
         try {
@@ -220,8 +236,8 @@ public class MainHook implements IXposedHookLoadPackage {
                 vibrator = (Vibrator) context.getSystemService(Context.VIBRATOR_SERVICE);
             }
             if (vibrator != null && vibrator.hasVibrator()) {
-                vibrator.vibrate(VibrationEffect.createOneShot(45, VibrationEffect.DEFAULT_AMPLITUDE));
-            }
-        } catch (Throwable ignored) {}
-    }
+vibrator.vibrate(VibrationEffect.createOneShot(45, VibrationEffect.DEFAULT_AMPLITUDE));
+}
+} catch (Throwable ignored) {}
+}
 }
