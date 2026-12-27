@@ -24,20 +24,13 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage;
 
 public class MainHook implements IXposedHookLoadPackage {
 
-    private static final float FIRST_SHAKE_PEAK = 8.2f;    // 第一下甩动的波峰阈值
-    private static final float SECOND_SHAKE_START = 6.5f;  // 第二下刚起步即触发的阈值（略低，保证起步瞬间秒亮）
-    private static final float VALLEY_THRESHOLD = 4.5f;    // 动作间隙回落阈值
-    private static final float AXIS_DOMINANCE_RATIO = 1.6f;// X轴必须明显大于Y/Z轴的倍数，严格屏蔽非侧面摇晃
-    private static final long MAX_SHAKE_DURATION_MS = 950L;// 两下之间的最大允许耗时
+    private static final float FIRST_SHAKE_PEAK = 8.0f;    // 第一下侧甩波峰阈值
+    private static final float SECOND_SHAKE_START = 6.2f;  // 第二下刚起步即触发的阈值
+    private static final float VALLEY_THRESHOLD = 4.8f;    // 动作间隙回落阈值
+    private static final long MAX_SHAKE_DURATION_MS = 1000L;// 两下之间的最大允许耗时
     private static final long COOLDOWN_MS = 1000L;         // 触发冷却时间
     private static final long WAKE_WINDOW_MS = 3500L;      // 显著运动唤醒窗口
 
-    // 状态机：
-    // 0 = 等待第一下起手(波峰1)
-    // 1 = 第一下起手中，等待过半回落
-    // 2 = 等待第一下收尾(反向波峰2)
-    // 3 = 第一下已完成，等待进入第二下前的短暂停顿回落
-    // 4 = 就绪！第二下刚起步跨过 SECOND_SHAKE_START 瞬间立即触发
     private int state = 0;
     private int firstDirection = 0;
     private long shakeStartTime = 0L;
@@ -155,22 +148,17 @@ public class MainHook implements IXposedHookLoadPackage {
                     float absY = Math.abs(event.values[1]);
                     float absZ = Math.abs(event.values[2]);
 
-                    // 严格方向过滤：当存在明显动作时，如果上下(Y)或前后(Z)分量过大，直接判定为非侧边摇晃并重置
-                    float maxOtherAxis = Math.max(absY, absZ);
-                    if (maxOtherAxis > 4.0f && absX < maxOtherAxis * AXIS_DOMINANCE_RATIO) {
-                        resetState();
-                        return;
-                    }
-
                     if (state > 0 && (now - shakeStartTime > MAX_SHAKE_DURATION_MS)) {
                         resetState();
                     }
 
+                    // 侧面摇晃方向判定：侧向力(X)必须明显大于前后(Z)的 1.4 倍，且大于上下(Y)的 1.1 倍（容许手腕圆弧甩动离心力）
+                    boolean isLateralDominant = (absX > absZ * 1.4f) && (absX > absY * 1.1f);
                     int dir = (rawX > 0) ? 1 : -1;
 
                     switch (state) {
                         case 0: // 等待第一下起手
-                            if (absX > FIRST_SHAKE_PEAK && absX > maxOtherAxis * AXIS_DOMINANCE_RATIO) {
+                            if (absX > FIRST_SHAKE_PEAK && isLateralDominant) {
                                 state = 1;
                                 firstDirection = dir;
                                 shakeStartTime = now;
@@ -182,7 +170,7 @@ public class MainHook implements IXposedHookLoadPackage {
                             }
                             break;
                         case 2: // 等待第一下收尾（反方向回拉）
-                            if (absX > FIRST_SHAKE_PEAK && dir != firstDirection && absX > maxOtherAxis * AXIS_DOMINANCE_RATIO) {
+                            if (absX > FIRST_SHAKE_PEAK && dir != firstDirection && isLateralDominant) {
                                 state = 3;
                             }
                             break;
@@ -191,8 +179,8 @@ public class MainHook implements IXposedHookLoadPackage {
                                 state = 4;
                             }
                             break;
-                        case 4: // 第二下刚起步（跨过 6.5f 即刻秒开/秒关！）
-                            if (absX > SECOND_SHAKE_START && absX > maxOtherAxis * AXIS_DOMINANCE_RATIO) {
+                        case 4: // 第二下刚起步（跨过 6.2f 且为侧向动作即刻触发！）
+                            if (absX > SECOND_SHAKE_START && isLateralDominant) {
                                 resetState();
                                 lastToggleTime = now;
                                 toggleTorch(context, cameraManager);
@@ -204,7 +192,7 @@ public class MainHook implements IXposedHookLoadPackage {
                 public void onAccuracyChanged(Sensor sensor, int accuracy) {}
             }, linearAccel, SensorManager.SENSOR_DELAY_GAME);
 
-            XposedBridge.log("ShakeTorch: 纯侧边X轴-第二下起步秒触发监听已启动");
+            XposedBridge.log("ShakeTorch: 侧边X轴-第二下起步秒触发(优化容差版)已启动");
         } catch (Throwable t) {
             XposedBridge.log("ShakeTorch 初始化失败: " + t.getMessage());
         }
@@ -226,19 +214,21 @@ public class MainHook implements IXposedHookLoadPackage {
             XposedBridge.log("ShakeTorch 切换失败: " + t.getMessage());
         }
     }
-private void updateWakeLockForTorchState(boolean torchEnabled) {
-if (motionWakeLock == null) return;
-try {
-if (torchEnabled) {
-motionWakeLock.acquire(15 * 60 * 1000L);
-} else if (motionWakeLock.isHeld()) {
-motionWakeLock.release();
-}
-} catch (Throwable ignored) {}
-}
-private void vibrateFeedback(Context context) {
-try {
-Vibrator vibrator;
+
+    private void updateWakeLockForTorchState(boolean torchEnabled) {
+        if (motionWakeLock == null) return;
+        try {
+            if (torchEnabled) {
+                motionWakeLock.acquire(15 * 60 * 1000L);
+            } else if (motionWakeLock.isHeld()) {
+                motionWakeLock.release();
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private void vibrateFeedback(Context context) {
+        try {
+            Vibrator vibrator;
 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
 VibratorManager vm = (VibratorManager) context.getSystemService(Context.VIBRATOR_MANAGER_SERVICE);
 vibrator = vm.getDefaultVibrator();
