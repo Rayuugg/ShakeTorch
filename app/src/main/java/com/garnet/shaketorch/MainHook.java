@@ -24,19 +24,23 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage;
 
 public class MainHook implements IXposedHookLoadPackage {
 
-    // 侧边左右（X轴）摇晃波峰阈值（单轴数值比合加速度略小，8.5f 手腕左右轻晃两下即可流畅触发）
+    // 侧边左右（X轴）摇晃波峰阈值（保持 8.5f 轻晃省力手感）
     private static final float LATERAL_PEAK_THRESHOLD = 8.5f;
-    // 回落低谷阈值（X轴加速度回落到此值以下，确认完成一次侧向甩动）
+    // 回落低谷阈值（确认完成单向甩动，准备接收反向动作）
     private static final float LATERAL_VALLEY_THRESHOLD = 3.5f;
-    // 连续两次侧边摇晃的最大总耗时（毫秒）
-    private static final long MAX_SHAKE_DURATION_MS = 750L;
+    // 需要累计的有效半周期波峰次数：4 次 = 完整的“左-右-左-右”两下摇晃
+    private static final int REQUIRED_PEAK_COUNT = 4;
+    // 完成整套“摇两下”动作的最大总耗时（放宽至 1100ms，从容不迫）
+    private static final long MAX_SHAKE_DURATION_MS = 1100L;
     // 触发后的冷却时间（毫秒）
     private static final long COOLDOWN_MS = 1000L;
     // 检测到拿起/移动后的短暂唤醒时长（毫秒）
     private static final long WAKE_WINDOW_MS = 3500L;
 
-    // 状态机阶段：0=等待第一次侧晃波峰，1=已达第一次波峰(等待回落)，2=已回落(等待第二次侧晃波峰)
-    private int shakeState = 0;
+    // 方向状态机变量
+    private int peakCount = 0;          // 已累计的反向波峰数 (0 ~ 4)
+    private int lastPeakDirection = 0;  // 上一次波峰方向：1=正向，-1=负向，0=无
+    private boolean readyForNextPeak = true; // 是否已回落到低谷，准备接收下一个反向波峰
     private long firstPeakTime = 0L;
 
     private boolean isInitialized = false;
@@ -139,7 +143,6 @@ public class MainHook implements IXposedHookLoadPackage {
                 sensorManager.requestTriggerSensor(significantMotionListener, sigMotionSensor);
             }
 
-            // 优先使用已剔除重力的 LINEAR_ACCELERATION，保证倾斜握持手机时 X 轴不会受重力分量干扰
             Sensor linearAccel = sensorManager.getDefaultSensor(Sensor.TYPE_LINEAR_ACCELERATION);
             final boolean hasLinearAccel = (linearAccel != null);
             if (!hasLinearAccel) {
@@ -156,41 +159,50 @@ public class MainHook implements IXposedHookLoadPackage {
 
                     boolean isScreenOff = (powerManager != null && !powerManager.isInteractive());
                     if (!isTorchOn && isScreenOff && isPocketCovered) {
-                        shakeState = 0;
+                        resetShakeState();
                         return;
                     }
 
-                    // 仅提取 X 轴（屏幕左右侧边方向）的加速度，忽略 Y 轴（上下）和 Z 轴（前后）
-                    float lateralAccel = Math.abs(event.values[0]);
+                    // 保留正负符号以区分向左（正/负）还是向右（反方向）
+                    float rawX = event.values[0];
+                    float absX = Math.abs(rawX);
 
-                    // 如果是纯原始加速度传感器（无线性传感器降级时），过滤掉静止重力倾向并要求侧向占主导
                     if (!hasLinearAccel) {
-                        float y = Math.abs(event.values[1]);
                         float z = Math.abs(event.values[2]);
-                        // 侧边摇晃时 X 轴瞬时加速度明显大于 Z 轴前后分量
-                        if (lateralAccel <= z) {
-                            lateralAccel = 0f;
+                        if (absX <= z) {
+                            absX = 0f;
                         }
                     }
 
-                    if (shakeState > 0 && (now - firstPeakTime > MAX_SHAKE_DURATION_MS)) {
-                        shakeState = 0;
+                    // 超过 1100ms 未完成整套两下摇晃，自动重置计数
+                    if (peakCount > 0 && (now - firstPeakTime > MAX_SHAKE_DURATION_MS)) {
+                        resetShakeState();
                     }
 
-                    if (shakeState == 0) {
-                        if (lateralAccel > LATERAL_PEAK_THRESHOLD) {
-                            shakeState = 1;
-                            firstPeakTime = now;
-                        }
-                    } else if (shakeState == 1) {
-                        if (lateralAccel < LATERAL_VALLEY_THRESHOLD) {
-                            shakeState = 2;
-                        }
-                    } else if (shakeState == 2) {
-                        if (lateralAccel > LATERAL_PEAK_THRESHOLD) {
-                            shakeState = 0;
-                            lastToggleTime = now;
-                            toggleTorch(context, cameraManager);
+                    // 1. 检测加速度回落到低谷，解锁下一次波峰接收
+                    if (!readyForNextPeak && absX < LATERAL_VALLEY_THRESHOLD) {
+                        readyForNextPeak = true;
+                    }
+
+                    // 2. 达到波峰阈值且处于可接收状态
+                    if (readyForNextPeak && absX > LATERAL_PEAK_THRESHOLD) {
+                        int currentDirection = (rawX > 0) ? 1 : -1;
+
+                        // 必须是首次波峰，或者与上一次波峰方向相反（确保是真正的左右往返摇晃）
+                        if (peakCount == 0 || currentDirection != lastPeakDirection) {
+                            if (peakCount == 0) {
+                                firstPeakTime = now;
+                            }
+                            peakCount++;
+                            lastPeakDirection = currentDirection;
+                            readyForNextPeak = false;
+
+                            // 累计满 4 个交替方向波峰（完整摇两下），触发手电筒切换
+                            if (peakCount >= REQUIRED_PEAK_COUNT) {
+                                resetShakeState();
+                                lastToggleTime = now;
+                                toggleTorch(context, cameraManager);
+                            }
                         }
                     }
                 }
@@ -199,10 +211,16 @@ public class MainHook implements IXposedHookLoadPackage {
                 public void onAccuracyChanged(Sensor sensor, int accuracy) {}
             }, linearAccel, SensorManager.SENSOR_DELAY_GAME);
 
-            XposedBridge.log("ShakeTorch: 侧边X轴摇晃手电筒监听已启动");
+            XposedBridge.log("ShakeTorch: 侧边X轴严格摇两下（4交替波峰）监听已启动");
         } catch (Throwable t) {
             XposedBridge.log("ShakeTorch 初始化失败: " + t.getMessage());
         }
+    }
+
+    private void resetShakeState() {
+        peakCount = 0;
+        lastPeakDirection = 0;
+        readyForNextPeak = true;
     }
 
     private void toggleTorch(Context context, CameraManager cameraManager) {
@@ -220,21 +238,20 @@ public class MainHook implements IXposedHookLoadPackage {
     private void updateWakeLockForTorchState(boolean torchEnabled) {
         if (motionWakeLock == null) return;
         try {
-            if (torchEnabled) {
-                motionWakeLock.acquire(15 * 60 * 1000L);
-            } else if (motionWakeLock.isHeld()) {
-                motionWakeLock.release();
-            }
-        } catch (Throwable ignored) {}
-    }
-
-    private void vibrateFeedback(Context context) {
-        try {
-            Vibrator vibrator;
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                VibratorManager vm = (VibratorManager) context.getSystemService(Context.VIBRATOR_MANAGER_SERVICE);
-                vibrator = vm.getDefaultVibrator();
-            } else {vibrator = (Vibrator) context.getSystemService(Context.VIBRATOR_SERVICE);
+            if (torchEnabled) {motionWakeLock.acquire(15 * 60 * 1000L);
+} else if (motionWakeLock.isHeld()) {
+motionWakeLock.release();
+}
+} catch (Throwable ignored) {}
+}
+private void vibrateFeedback(Context context) {
+try {
+Vibrator vibrator;
+if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+VibratorManager vm = (VibratorManager) context.getSystemService(Context.VIBRATOR_MANAGER_SERVICE);
+vibrator = vm.getDefaultVibrator();
+} else {
+vibrator = (Vibrator) context.getSystemService(Context.VIBRATOR_SERVICE);
 }
 if (vibrator != null && vibrator.hasVibrator()) {
 vibrator.vibrate(VibrationEffect.createOneShot(45, VibrationEffect.DEFAULT_AMPLITUDE));
