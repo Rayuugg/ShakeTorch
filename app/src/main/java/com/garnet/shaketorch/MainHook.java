@@ -22,15 +22,16 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage;
 
 public class MainHook implements IXposedHookLoadPackage {
 
-    // 摇晃触发阈值 (m/s^2)，数值越大需要甩得越用力，默认 16.5f 兼顾灵敏度与防误触
+    // 摇晃触发阈值 (m/s^2)
     private static final float SHAKE_THRESHOLD = 16.5f;
-    // 连续两次峰值之间的最大间隔 (毫秒)，需要甩动两次(来回一次)才触发，防止单次磕碰误开
+    // 连续两次峰值之间的最大间隔 (毫秒)
     private static final long SHAKE_INTERVAL_MS = 450L;
-    // 触发后的冷却时间 (毫秒)，防止瞬间开关两次
+    // 触发后的冷却时间 (毫秒)
     private static final long COOLDOWN_MS = 1500L;
 
     private boolean isInitialized = false;
     private boolean isTorchOn = false;
+    private volatile boolean isPocketCovered = false; // 距离传感器防口袋遮挡标志
     private long lastShakePeakTime = 0L;
     private long lastToggleTime = 0L;
     private String backCameraId = null;
@@ -64,7 +65,7 @@ public class MainHook implements IXposedHookLoadPackage {
 
             if (sensorManager == null || cameraManager == null) return;
 
-            // 查找后置带闪光灯的摄像头 ID
+            // 1. 查找后置带闪光灯的摄像头 ID
             for (String id : cameraManager.getCameraIdList()) {
                 CameraCharacteristics chars = cameraManager.getCameraCharacteristics(id);
                 Boolean hasFlash = chars.get(CameraCharacteristics.FLASH_INFO_AVAILABLE);
@@ -78,7 +79,7 @@ public class MainHook implements IXposedHookLoadPackage {
 
             if (backCameraId == null) return;
 
-            // 监听系统手电筒真实状态，保持与控制中心同步
+            // 2. 监听系统手电筒状态变化
             cameraManager.registerTorchCallback(new CameraManager.TorchCallback() {
                 @Override
                 public void onTorchModeChanged(String cameraId, boolean enabled) {
@@ -88,7 +89,24 @@ public class MainHook implements IXposedHookLoadPackage {
                 }
             }, null);
 
-            // 使用 LINEAR_ACCELERATION (线性加速度，已自动剔除重力影响)
+            // 3. 注册距离传感器 (防口袋误触核心)
+            Sensor proximitySensor = sensorManager.getDefaultSensor(Sensor.TYPE_PROXIMITY);
+            if (proximitySensor != null) {
+                final float maxRange = proximitySensor.getMaximumRange();
+                sensorManager.registerListener(new SensorEventListener() {
+                    @Override
+                    public void onSensorChanged(SensorEvent event) {
+                        float distance = event.values[0];
+                        // 距离小于最大量程（通常为 0cm 或 < 5cm）判定为被口袋/物体遮挡
+                        isPocketCovered = (distance < maxRange && distance < 5.0f);
+                    }
+
+                    @Override
+                    public void onAccuracyChanged(Sensor sensor, int accuracy) {}
+                }, proximitySensor, SensorManager.SENSOR_DELAY_NORMAL);
+            }
+
+            // 4. 注册加速度传感器 (在 SystemUI 进程中即便熄屏，只要触发硬件中断或持锁即可保持感知)
             Sensor linearAccel = sensorManager.getDefaultSensor(Sensor.TYPE_LINEAR_ACCELERATION);
             if (linearAccel == null) {
                 linearAccel = sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER);
@@ -104,8 +122,10 @@ public class MainHook implements IXposedHookLoadPackage {
                         return;
                     }
 
-                    // 熄屏且手电筒未开启时，不响应摇晃（避免放口袋走路误触发；若已开启手电筒则允许熄屏摇晃关闭）
-                    if (powerManager != null && !powerManager.isInteractive() && !isTorchOn) {
+                    // 防口袋误触：如果屏幕处于熄灭状态，且距离传感器被遮挡，拒绝开启手电筒
+                    // (若此时手电筒已经是亮着的，则允许在任何状态下摇晃关闭，方便盲操)
+                    boolean isScreenOff = (powerManager != null && !powerManager.isInteractive());
+                    if (isScreenOff && isPocketCovered && !isTorchOn) {
                         return;
                     }
 
@@ -133,7 +153,7 @@ public class MainHook implements IXposedHookLoadPackage {
                 public void onAccuracyChanged(Sensor sensor, int accuracy) {}
             }, linearAccel, SensorManager.SENSOR_DELAY_GAME);
 
-            XposedBridge.log("ShakeTorch: SystemUI 摇晃手电筒监听已启动");
+            XposedBridge.log("ShakeTorch: 熄屏摇晃+防口袋误触监听已启动");
         } catch (Throwable t) {
             XposedBridge.log("ShakeTorch 初始化失败: " + t.getMessage());
         }
