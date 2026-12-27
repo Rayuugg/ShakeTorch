@@ -24,18 +24,18 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage;
 
 public class MainHook implements IXposedHookLoadPackage {
 
-    // 摇晃波峰触发阈值 (9.2f 轻晃手腕即可达到)
-    private static final float SHAKE_PEAK_THRESHOLD = 9.2f;
-    // 回落低谷阈值 (加速度降到此值以下，判定第一次甩动已结束，准备接收第二次)
-    private static final float SHAKE_VALLEY_THRESHOLD = 4.5f;
-    // 整个两次摇晃动作的最大总耗时 (毫秒)
+    // 侧边左右（X轴）摇晃波峰阈值（单轴数值比合加速度略小，8.5f 手腕左右轻晃两下即可流畅触发）
+    private static final float LATERAL_PEAK_THRESHOLD = 8.5f;
+    // 回落低谷阈值（X轴加速度回落到此值以下，确认完成一次侧向甩动）
+    private static final float LATERAL_VALLEY_THRESHOLD = 3.5f;
+    // 连续两次侧边摇晃的最大总耗时（毫秒）
     private static final long MAX_SHAKE_DURATION_MS = 750L;
-    // 触发后的冷却时间 (毫秒)
+    // 触发后的冷却时间（毫秒）
     private static final long COOLDOWN_MS = 1000L;
-    // 检测到拿起/移动后的短暂唤醒时长 (毫秒)
+    // 检测到拿起/移动后的短暂唤醒时长（毫秒）
     private static final long WAKE_WINDOW_MS = 3500L;
 
-    // 状态机阶段：0=等待第一次波峰，1=已达第一次波峰(等待回落)，2=已回落(等待第二次波峰)
+    // 状态机阶段：0=等待第一次侧晃波峰，1=已达第一次波峰(等待回落)，2=已回落(等待第二次侧晃波峰)
     private int shakeState = 0;
     private long firstPeakTime = 0L;
 
@@ -139,14 +139,13 @@ public class MainHook implements IXposedHookLoadPackage {
                 sensorManager.requestTriggerSensor(significantMotionListener, sigMotionSensor);
             }
 
+            // 优先使用已剔除重力的 LINEAR_ACCELERATION，保证倾斜握持手机时 X 轴不会受重力分量干扰
             Sensor linearAccel = sensorManager.getDefaultSensor(Sensor.TYPE_LINEAR_ACCELERATION);
-            if (linearAccel == null) {
+            final boolean hasLinearAccel = (linearAccel != null);
+            if (!hasLinearAccel) {
                 linearAccel = sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER);
             }
 
-            final boolean isRawAccel = (linearAccel.getType() == Sensor.TYPE_ACCELEROMETER);
-
-            // 使用 SENSOR_DELAY_FASTEST 最高采样率，确保不错过任何一次快速轻晃的波峰与低谷
             sensorManager.registerListener(new SensorEventListener() {
                 @Override
                 public void onSensorChanged(SensorEvent event) {
@@ -161,31 +160,34 @@ public class MainHook implements IXposedHookLoadPackage {
                         return;
                     }
 
-                    float x = event.values[0];
-                    float y = event.values[1];
-                    float z = event.values[2];
+                    // 仅提取 X 轴（屏幕左右侧边方向）的加速度，忽略 Y 轴（上下）和 Z 轴（前后）
+                    float lateralAccel = Math.abs(event.values[0]);
 
-                    double acceleration = Math.sqrt(x * x + y * y + z * z);
-                    if (isRawAccel) {
-                        acceleration = Math.abs(acceleration - SensorManager.GRAVITY_EARTH);
+                    // 如果是纯原始加速度传感器（无线性传感器降级时），过滤掉静止重力倾向并要求侧向占主导
+                    if (!hasLinearAccel) {
+                        float y = Math.abs(event.values[1]);
+                        float z = Math.abs(event.values[2]);
+                        // 侧边摇晃时 X 轴瞬时加速度明显大于 Z 轴前后分量
+                        if (lateralAccel <= z) {
+                            lateralAccel = 0f;
+                        }
                     }
 
-                    // 超时重置状态机（超过 750ms 未完成第二次摇晃则归零）
                     if (shakeState > 0 && (now - firstPeakTime > MAX_SHAKE_DURATION_MS)) {
                         shakeState = 0;
                     }
 
                     if (shakeState == 0) {
-                        if (acceleration > SHAKE_PEAK_THRESHOLD) {
+                        if (lateralAccel > LATERAL_PEAK_THRESHOLD) {
                             shakeState = 1;
                             firstPeakTime = now;
                         }
                     } else if (shakeState == 1) {
-                        if (acceleration < SHAKE_VALLEY_THRESHOLD) {
+                        if (lateralAccel < LATERAL_VALLEY_THRESHOLD) {
                             shakeState = 2;
                         }
                     } else if (shakeState == 2) {
-                        if (acceleration > SHAKE_PEAK_THRESHOLD) {
+                        if (lateralAccel > LATERAL_PEAK_THRESHOLD) {
                             shakeState = 0;
                             lastToggleTime = now;
                             toggleTorch(context, cameraManager);
@@ -195,9 +197,9 @@ public class MainHook implements IXposedHookLoadPackage {
 
                 @Override
                 public void onAccuracyChanged(Sensor sensor, int accuracy) {}
-            }, linearAccel, SensorManager.SENSOR_DELAY_FASTEST);
+            }, linearAccel, SensorManager.SENSOR_DELAY_GAME);
 
-            XposedBridge.log("ShakeTorch: 三段式状态机摇晃手电筒已启动");
+            XposedBridge.log("ShakeTorch: 侧边X轴摇晃手电筒监听已启动");
         } catch (Throwable t) {
             XposedBridge.log("ShakeTorch 初始化失败: " + t.getMessage());
         }
@@ -232,10 +234,9 @@ public class MainHook implements IXposedHookLoadPackage {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 VibratorManager vm = (VibratorManager) context.getSystemService(Context.VIBRATOR_MANAGER_SERVICE);
                 vibrator = vm.getDefaultVibrator();
-            } else {
-                vibrator = (Vibrator) context.getSystemService(Context.VIBRATOR_SERVICE);
-            }
-            if (vibrator != null && vibrator.hasVibrator()) {
+            } else {vibrator = (Vibrator) context.getSystemService(Context.VIBRATOR_SERVICE);
+}
+if (vibrator != null && vibrator.hasVibrator()) {
 vibrator.vibrate(VibrationEffect.createOneShot(45, VibrationEffect.DEFAULT_AMPLITUDE));
 }
 } catch (Throwable ignored) {}
