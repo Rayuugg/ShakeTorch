@@ -1,0 +1,2 @@
+-keep class com.garnet.shaketorch.** { *; }
+-dontwarn de.robv.android.xposed.**
